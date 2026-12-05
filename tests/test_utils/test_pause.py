@@ -1,5 +1,6 @@
 # coding:utf-8
 """utils/pause.py 暂停控制器测试。"""
+import sys
 import threading
 import time
 
@@ -86,6 +87,21 @@ def test_checkpoint_passes_through_when_running(controller):
     assert time.monotonic() - start < 0.5
 
 
+def test_pause_and_resume_take_effect_before_receipt(controller, control_path, monkeypatch):
+    receipts = []
+    write_state = controller._write_state
+
+    def record_receipt(state):
+        write_state(state)
+        receipts.append((read_state(control_path), controller.is_paused()))
+
+    monkeypatch.setattr(controller, "_write_state", record_receipt)
+    controller.request_pause()
+    controller.request_resume()
+
+    assert receipts == [(STATE_PAUSING, True), (STATE_RUNNING, False)]
+
+
 def test_checkpoint_blocks_during_pause_and_announces_once(controller, log_stub):
     """暂停中卡点阻塞；暂停风险日志多线程也只播报一次。"""
     controller.request_pause()
@@ -113,6 +129,21 @@ def test_checkpoint_blocks_during_pause_and_announces_once(controller, log_stub)
     assert sorted(done) == [1, 1]
     assert RESUME_LOG_MESSAGE in log_stub.messages
     assert read_state(controller._control_path) == STATE_RUNNING
+
+
+def test_paused_seconds_accumulate_while_blocked(controller, log_stub):
+    """卡点阻塞的时长累计到 paused_seconds，供任务把暂停时长从自身时限中扣除（含输入后端内部的卡点）。"""
+    assert controller.paused_seconds == 0
+    controller.request_pause()
+    worker = threading.Thread(target=controller.checkpoint)
+    worker.start()
+    time.sleep(0.3)
+    controller.request_resume()
+    worker.join(timeout=5)
+    assert 0.2 <= controller.paused_seconds < 5
+    before = controller.paused_seconds
+    controller.checkpoint()  # 运行中经过卡点不计入
+    assert controller.paused_seconds == before
 
 
 def test_resume_log_precedes_release(controller, log_stub):
@@ -213,6 +244,15 @@ def test_stop_raises_at_next_checkpoint(controller, control_path, log_stub):
     assert pause_mod.STOP_LOG_MESSAGE in log_stub.messages
     with pytest.raises(pause_mod.RunStopRequested):
         controller.checkpoint()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="只有 Windows 上替换正被读取的文件会失败")
+def test_stop_receipt_is_written_while_reader_holds_file(controller, control_path):
+    """回执只写一次：替换时撞上图形界面正在读回执文件，要等对方读完再写，不能丢掉。"""
+    reader = open(control_path + pause_mod.STATE_FILE_SUFFIX, "r", encoding="utf-8")
+    threading.Timer(0.05, reader.close).start()
+    controller.request_stop()
+    assert read_state(control_path) == pause_mod.STATE_STOPPING
 
 
 def test_stop_is_not_swallowed_by_except_exception(controller):
@@ -349,7 +389,7 @@ def test_module_import_does_not_initialize_logger():
     from pathlib import Path
 
     code = "import sys, utils.pause; print('module.logger' in sys.modules, 'module.config' in sys.modules)"
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                            cwd=str(Path(__file__).resolve().parents[2]), timeout=60)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", cwd=str(Path(__file__).resolve().parents[2]), timeout=60)
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["False", "False"]

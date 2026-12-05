@@ -56,9 +56,9 @@ class TestGuiStartedEnvContract:
     def test_all_written_values_are_recognized(self, monkeypatch):
         import re
         from pathlib import Path
-        source = (Path(__file__).resolve().parents[2] / 'app' / 'log_interface.py').read_text(encoding='utf-8')
+        source = (Path(__file__).resolve().parents[2] / 'app' / 'content' / 'run_controller.py').read_text(encoding='utf-8')
         written = re.findall(r'env\.insert\("MARCH7TH_GUI_STARTED", "([^"]+)"\)', source)
-        assert written, "app/log_interface.py 中应存在 MARCH7TH_GUI_STARTED 写入点"
+        assert written, "app/run_controller.py 中应存在 MARCH7TH_GUI_STARTED 写入点"
         for value in written:
             monkeypatch.setenv("MARCH7TH_GUI_STARTED", value)
             assert is_gui_started() is True, f"写入值 {value!r} 未被 is_gui_started() 认可"
@@ -108,3 +108,77 @@ class TestNonInteractive:
         with pytest.raises(SystemExit) as exc:
             console.pause_and_retry()
         assert exc.value.code == 1
+
+
+@pytest.mark.parametrize("parent,create,expected_allocate", [
+    (True, False, False),
+    (False, False, False),
+    (False, True, True),
+])
+def test_launcher_connects_missing_output(monkeypatch, parent, create, expected_allocate):
+    import ctypes
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from utils import console
+
+    kernel32 = Mock()
+    kernel32.GetConsoleWindow.return_value = 0
+    kernel32.AttachConsole.return_value = parent
+    kernel32.AllocConsole.return_value = True
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel32), raising=False)
+    redirected = object()
+    streams = SimpleNamespace(platform="win32", stdout=redirected, stderr=None)
+    monkeypatch.setattr(console, "sys", streams)
+    open_output = Mock()
+    monkeypatch.setattr(console, "open", open_output, raising=False)
+
+    console.connect_launcher_console(create=create)
+
+    assert streams.stdout is redirected
+    kernel32.AttachConsole.assert_called_once_with(-1)
+    assert kernel32.AllocConsole.called == expected_allocate
+    if parent or expected_allocate:
+        assert streams.stderr is open_output.return_value
+    else:
+        assert streams.stderr is None
+        open_output.assert_not_called()
+
+
+def test_redirected_launcher_leaves_pipes_intact(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+    from utils import console
+
+    streams = SimpleNamespace(platform="win32", stdout=object(), stderr=object())
+    monkeypatch.setattr(console, "sys", streams)
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)
+    console.connect_launcher_console(create=True)
+
+
+class TestMinimizeConsoleWindow:
+    def test_minimizes_without_activation(self, monkeypatch):
+        """免 UAC 计划任务启动的管理员进程：与 UAC 启动的窗口一致（SW_SHOWMINNOACTIVE）"""
+        import ctypes
+        import sys
+        from types import SimpleNamespace
+        from utils import console
+
+        calls = []
+        fake = SimpleNamespace(kernel32=SimpleNamespace(GetConsoleWindow=lambda: 1234),
+                               user32=SimpleNamespace(ShowWindow=lambda hwnd, cmd: calls.append((hwnd, cmd))))
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(ctypes, "windll", fake, raising=False)
+        console.minimize_console_window()
+        assert calls == [(1234, 7)]
+
+    def test_no_console_window(self, monkeypatch):
+        import ctypes
+        import sys
+        from types import SimpleNamespace
+        from utils import console
+
+        fake = SimpleNamespace(kernel32=SimpleNamespace(GetConsoleWindow=lambda: 0),
+                               user32=SimpleNamespace(ShowWindow=lambda hwnd, cmd: pytest.fail("没有控制台窗口时不应调用")))
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(ctypes, "windll", fake, raising=False)
+        console.minimize_console_window()

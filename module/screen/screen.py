@@ -1,16 +1,30 @@
+import os
 import sys
 import time
 import json
 import threading
 from collections import deque
+from functools import cached_property
+
+import cv2
+import numpy as np
+
 from utils.color import green
 from utils.singleton import SingletonMeta
+from utils.image_utils import ImageUtils
 from utils.logger.logger import Logger
 from typing import Optional
 from module.automation import auto
+from module.automation.automation import screenshot_retry_timeout
+from module.automation.input_base import input_deadline, limit_input_deadline
+from module.game.adb_cloud import raise_if_cloud_floating_ball
+from module.game.adb_transport import AdbError
 from module.automation.background_input import GameWindowLost, InputInterrupted
 from module.config import cfg
-from utils.phone_menu import menu_match_score
+from module.config.platform import ProfileAssetNotFoundError, TouchProfileInputError, get_control_backend, get_ui_profile
+from module.localization import get_raw_instance_names, tr
+from module.ocr import ocr
+from utils.pause import pause_ctl
 
 
 class Screen(metaclass=SingletonMeta):
@@ -20,31 +34,26 @@ class Screen(metaclass=SingletonMeta):
 
     SCREEN_MATCH_THRESHOLD = 0.88
 
-    def __init__(self, config_path, logger: Optional[Logger] = None):
+    def __init__(self, config_path=None, logger: Optional[Logger] = None):
         """
         初始化界面管理器。
-        :param config_path: 界面配置文件的路径。
+        :param config_path: 界面图路径，省略时使用所选 UI 形态的界面图。
         :param logger: 日志管理器实例，用于记录日志。
         """
         self.logger = logger
         self.current_screen = None  # 当前显示的界面
         self.current_screen_threshold = 0  # 当前界面的阈值
-        self.screen_map = {}  # 存储界面信息的字典
+        self.config_path = config_path
         self.wait_screen_change_time = 0.5
         self.lock = threading.Lock()  # 创建一个锁，用于线程同步
-        self._setup_screens_from_config(config_path)
 
-    def _add_screen(self, id, name, image_path, actions):
-        """
-        添加一个新界面到界面管理器。
-        :param id: 新界面的唯一标识。
-        :param name: 新界面的名称。
-        :param image_path: 用于识别界面的图片路径，可以是字符串或字符串列表（任一匹配即可）。
-        :param actions: 可切换的目标界面及操作序列。
-        """
-        self.screen_map[id] = {'name': name, 'image_path': image_path, 'actions': actions}
+    @cached_property
+    def screen_map(self):
+        # 首次使用时才加载界面图，允许未准备触屏素材时导入模块。
+        config_path = self.config_path if self.config_path is not None else get_ui_profile(cfg).screens_path
+        return self._load_screens_from_config(config_path)
 
-    def _setup_screens_from_config(self, config_path):
+    def _load_screens_from_config(self, config_path):
         """
         从配置文件加载界面配置信息。
         :param config_path: 配置文件路径。
@@ -52,11 +61,19 @@ class Screen(metaclass=SingletonMeta):
         try:
             with open(config_path, 'r', encoding='utf-8') as file:
                 configs = json.load(file)
-                for config in configs:
-                    self._add_screen(config["id"], config["name"], config["image_path"], config["actions"])
-        except FileNotFoundError:
-            self.logger.error(f"配置文件不存在：{config_path}")
-            raise
+            return {
+                config["id"]: {
+                    "name": config["name"],
+                    "image_path": config["image_path"],
+                    "image_crop": config.get("image_crop"),
+                    "image_mask": config.get("image_mask"),
+                    "actions": config["actions"],
+                    "text_fallback": config.get("text_fallback"),
+                }
+                for config in configs
+            }
+        except FileNotFoundError as e:
+            raise ProfileAssetNotFoundError(tr("界面图文件不存在：{path}").format(path=config_path)) from e
         except Exception as e:
             self.logger.error(f"配置文件解析失败：{e}")
             raise
@@ -67,6 +84,10 @@ class Screen(metaclass=SingletonMeta):
         """
         self.current_screen = None
         self.current_screen_threshold = 0
+
+    def reload_profile(self):
+        self.__dict__.pop("screen_map", None)
+        self._reset_screen_state()
 
     def _detect_overlay_monitor_text(self):
         """
@@ -114,14 +135,20 @@ class Screen(metaclass=SingletonMeta):
                 "建议关闭帧率/硬件监控悬浮窗（如 FPS、CPU、GPU、RTSS、Afterburner 等）后重试"
             )
 
-    def _handle_autotry(self):
+    def dismiss_story_recap(self, *, take_screenshot=True):
+        """仅在识别到「稍后再看」时关闭前情提要。"""
+        point = auto.find_element("稍后再看", "text", take_screenshot=take_screenshot)
+        if not point or not auto.click_element_with_pos(point):
+            return False
+        self.logger.info("检测到开拓任务前情提要弹窗，已点击稍后再看")
+        return True
+
+    def recover_current_screen(self):
         """
         处理自动重试逻辑，包括按ESC键和处理特定的异常情况。
         """
         self._warn_overlay_monitor_text_if_needed()
-        if auto.click_element("稍后再看", "text", take_screenshot=False):
-            self.logger.info("检测到开拓任务前情提要弹窗，已点击稍后再看")
-        else:
+        if not self.dismiss_story_recap(take_screenshot=False):
             auto.press_key("esc")
             self.logger.warning("未识别出任何界面，请确保游戏画面干净，按ESC后重试")
         time.sleep(2)  # 等待屏幕变化
@@ -137,71 +164,145 @@ class Screen(metaclass=SingletonMeta):
             auto.click_element("./assets/images/zh_CN/base/confirm.png", "image", 0.9, take_screenshot=False)
             time.sleep(20)
 
-    def get_current_screen(self, autotry=True, max_retries=10):
+    def get_current_screen(self, autotry=True, max_retries=10, *, take_screenshot=True):
         """
         通过多次尝试来识别并获取当前界面。
-        :param autotry: 如果自动重试启用，则在未识别到界面时尝试按ESC键。
-        :param max_retries: 最大重试次数。
+        :param autotry: 未识别时是否重试；桌面模式同时尝试按ESC键恢复。
+        :param max_retries: 最多识别次数，触屏模式每次重新截图。
+        :param take_screenshot: False 时只识别调用方提供的完整帧，不额外截图或恢复。
         :return: 如果成功识别到界面则返回True，否则返回False。
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        # 定义内部函数用于在线程中识别界面。必须看完所有候选再取最高分：
-        # 谁先越过 0.88 就停的话，主界面的小锚点会抢在手机菜单前面。
+        touch = get_ui_profile(cfg).name == "touch_720"
+        if not take_screenshot:
+            pause_ctl.checkpoint()
+            autotry, max_retries = False, 1
+            frame = getattr(auto, "screenshot", None)
+            if frame is None or frame.size != get_ui_profile(cfg).resolution:
+                self._reset_screen_state()
+                return False
+        auto_recover = autotry and not touch
+        screen_map = self.screen_map
+        found_event = threading.Event()
+
+        def recognition_allowed():
+            pause_ctl.checkpoint()
+            deadline = input_deadline.get() if touch else None
+            return deadline is None or time.monotonic() < deadline
+
+        # 定义内部函数用于在线程中识别界面
         def find_screen(screen_name, screen):
+            if found_event.is_set():
+                return None
             try:
-                if screen_name == "menu":
-                    result = self._menu_match_score(take_screenshot=False)
-                else:
-                    result = self._find_image(
-                        screen['image_path'],
-                        "image_threshold",
-                        self.SCREEN_MATCH_THRESHOLD,
-                        take_screenshot=False,
-                    )
-                self._consider_screen(screen_name, result)
-            except (InputInterrupted, GameWindowLost):
+                result = self._find_screen_image(
+                    screen,
+                    "image_threshold",
+                    self.SCREEN_MATCH_THRESHOLD,
+                    take_screenshot=False,
+                )
+                if result and not found_event.is_set():
+                    with self.lock:
+                        if not self.current_screen or self.current_screen_threshold < result:
+                            self.current_screen = screen_name
+                            self.current_screen_threshold = result
+                    found_event.set()
+                    return screen_name
+            except ProfileAssetNotFoundError:
                 raise
             except Exception as e:
                 self.logger.debug(f"识别界面出错：{e}")
+            return None
 
-        if self.current_screen == "menu" and self._menu_match_score(take_screenshot=True):
-            return True
-        if self.current_screen not in (None, "menu") and self._find_image(
-            self.screen_map[self.current_screen]['image_path'],
+        if not touch and self.current_screen is not None and self._find_screen_image(
+            screen_map[self.current_screen],
             "image_threshold",
             self.SCREEN_MATCH_THRESHOLD,
+            take_screenshot=take_screenshot,
         ):
             return True
 
         for i in range(max_retries):
-            auto.take_screenshot()
+            if not recognition_allowed():
+                self._reset_screen_state()
+                break
+            if take_screenshot:
+                auto.take_screenshot()
+            if not recognition_allowed():
+                self._reset_screen_state()
+                break
+            # 缓存页面也使用本轮截图，避免额外消耗一次触屏识别预算。
+            if touch and self.current_screen is not None and self._find_screen_image(
+                screen_map[self.current_screen],
+                "image_threshold",
+                self.SCREEN_MATCH_THRESHOLD,
+                take_screenshot=False,
+            ):
+                if recognition_allowed():
+                    return True
+                self._reset_screen_state()
+                break
             self._reset_screen_state()
+            found_event.clear()
 
             import psutil
             mem = psutil.virtual_memory()
             if mem.available > 2 * 1024**3:
-                executor = ThreadPoolExecutor(max_workers=len(self.screen_map))
-                futures = [executor.submit(find_screen, name, screen) for name, screen in self.screen_map.items()]
+                executor = ThreadPoolExecutor(max_workers=min(len(screen_map), os.cpu_count() or 4, 8))
                 try:
+                    futures = [executor.submit(find_screen, name, screen) for name, screen in screen_map.items()]
                     for future in as_completed(futures):
-                        future.result()
+                        if future.result() is not None:
+                            break
                 finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    # 后续导航会替换 auto.screenshot；等待已开始的识别结束，避免它们读到下一步的局部截图。
+                    executor.shutdown(wait=True, cancel_futures=True)
             else:
-                for name, screen in self.screen_map.items():
+                for name, screen in screen_map.items():
                     find_screen(name, screen)
+                    if self.current_screen:
+                        break
 
+            if not recognition_allowed():
+                self._reset_screen_state()
+                break
             if self.current_screen:
                 return True
 
-            if autotry:
-                self._handle_autotry()
+            # 图像匹配可能并发执行，OCR 回退统一在当前线程读取这一帧。
+            for screen_name, definition in screen_map.items():
+                if not recognition_allowed():
+                    self._reset_screen_state()
+                    return False
+                if self._matches_text_fallback(definition):
+                    if not recognition_allowed():
+                        self._reset_screen_state()
+                        return False
+                    self.current_screen = screen_name
+                    return True
+
+            if not recognition_allowed():
+                self._reset_screen_state()
+                break
+            if auto_recover:
+                self.recover_current_screen()
             else:
                 self.logger.debug("未识别出任何界面，请确保游戏画面干净")
-                break
+                if not autotry:
+                    break
+                if touch and i == 1:
+                    raise_if_cloud_floating_ball(cfg, auto, logger=self.logger)
+                if i + 1 < max_retries:
+                    delay = 0.5
+                    if (deadline := input_deadline.get()) is not None:
+                        delay = min(delay, max(0, deadline - time.monotonic()))
+                    time.sleep(delay)
 
-        self.logger.error("当前界面：未知")
+        if get_control_backend(cfg) == "adb":
+            self.logger.debug("当前界面：未知")
+        else:
+            self.logger.error("当前界面：未知")
         return False
 
     def find_shortest_path(self, start, end):
@@ -240,6 +341,9 @@ class Screen(metaclass=SingletonMeta):
         """
         if start_screen not in self.screen_map or target_screen not in self.screen_map:
             return False
+        if start_screen == "item_reward" and get_ui_profile(cfg).name == "touch_720":
+            # 启动恢复也会查询可达性；弹窗由 change_to 关闭后按实际落点重新规划。
+            return target_screen == start_screen or self.find_shortest_path("main", target_screen) is not None
         return self.find_shortest_path(start_screen, target_screen) is not None
 
     def get_switchable_screens(self, start_screen="main", include_start=True):
@@ -277,34 +381,122 @@ class Screen(metaclass=SingletonMeta):
         """
         return self.screen_map[id]["name"]
 
-    def _consider_screen(self, screen_name, score):
-        """保留相似度更高的界面。分数都是越高越好的相关系数。"""
-        if score is None:
-            return
-        score = float(score)
-        with self.lock:
-            if self.current_screen is None or score > self.current_screen_threshold:
-                self.current_screen = screen_name
-                self.current_screen_threshold = score
-
-    def _menu_match_score(self, take_screenshot=True):
-        return menu_match_score(auto.find_element, take_screenshot=take_screenshot)
-
-    def check_screen(self, target_screen):
+    def check_screen(self, target_screen, *, take_screenshot=True):
         """
         检查当前界面是否是指定的目标界面。
 
         :param target_screen: 目标界面的标识符。
+        :param take_screenshot: 是否重新截图。
         :return: 如果当前界面是目标界面，则返回True；否则返回False。
         """
-        if target_screen == "menu" and self._menu_match_score(take_screenshot=True):
-            self.current_screen = target_screen
-            return True
-        if self._find_image(self.screen_map[target_screen]['image_path'], "image", self.SCREEN_MATCH_THRESHOLD):
-            # 如果找到了目标界面的图像，则更新当前界面状态为目标界面
+        pause_ctl.checkpoint()
+        deadline = input_deadline.get() if get_ui_profile(cfg).name == "touch_720" else None
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        definition = self.screen_map[target_screen]
+        if take_screenshot and definition.get("text_fallback"):
+            auto.take_screenshot()
+            take_screenshot = False
+        matched = (self._find_screen_image(definition, "image", self.SCREEN_MATCH_THRESHOLD,
+                                          take_screenshot=take_screenshot)
+                   or self._matches_text_fallback(definition))
+        pause_ctl.checkpoint()
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        if matched:
             self.current_screen = target_screen
             return True
         return False
+
+    def _find_screen_image(self, definition, find_type, threshold=None, *, take_screenshot=True):
+        region = definition.get("image_crop")
+        if region is None:
+            return self._find_image(definition["image_path"], find_type, threshold,
+                                    take_screenshot=take_screenshot)
+
+        # 导航栏里的选中态只在导航栏核对，避免命中行动摘要内容区的同形图标。
+        # 对当前完整帧作局部副本，不改变并发识别和后续操作共用的截图。
+        if take_screenshot:
+            auto.take_screenshot()
+        frame = auto.screenshot
+        if frame is None or frame.size != get_ui_profile(cfg).resolution:
+            return None
+        path = get_ui_profile(cfg).resolve_image_path(definition["image_path"])
+        template = ImageUtils.read_image(path)
+        if template is None:
+            raise ProfileAssetNotFoundError(tr("触屏素材文件不存在：{path}").format(path=path))
+        pixels = np.asarray(frame.crop(tuple(region)).convert("RGB"))[:, :, ::-1].copy()
+        score, location = ImageUtils.scale_and_match_template(pixels, template)
+        self.logger.debug(f"目标图片：{path} 导航栏相似度：{score:.2f} 匹配阈值：{threshold}")
+        if not np.isfinite(score) or (threshold is not None and score < threshold):
+            mask_config = definition.get("image_mask")
+            if not mask_config:
+                return None
+            # 手机图标的外圈会透出场景；云游戏画面偏糊或背景变亮时只比较图标内部。
+            height, width = template.shape[:2]
+            margin = mask_config["margin"]
+            mask = np.zeros((height, width), np.uint8)
+            mask[margin:height - margin, margin:width - margin] = 255
+            result = cv2.matchTemplate(pixels, template, cv2.TM_CCOEFF_NORMED, mask=mask)
+            result[~np.isfinite(result)] = -1
+            _, score, _, location = cv2.minMaxLoc(result)
+            self.logger.debug(f"目标图片：{path} 图标相似度：{score:.3f} 匹配阈值：{mask_config['threshold']}")
+            if score < mask_config["threshold"]:
+                return None
+        if find_type == "image_position":
+            height, width = template.shape[:2]
+            return region[0] + location[0] + width // 2, region[1] + location[1] + height // 2
+        return score if find_type == "image_threshold" else True
+
+    def click_screen(self, target_screen):
+        """用新画面核对界面图标，沿用同一匹配规则点按一次。"""
+        pause_ctl.checkpoint()
+        deadline = input_deadline.get()
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        definition = self.screen_map[target_screen]
+        if definition.get("image_crop") is None:
+            raise ValueError(f"界面图标缺少识别区域：{target_screen}")
+        point = self._find_screen_image(definition, "image_position", self.SCREEN_MATCH_THRESHOLD)
+        pause_ctl.checkpoint()
+        if not point or (deadline is not None and time.monotonic() >= deadline):
+            return False
+        return auto.mouse_click(*point)
+
+    def _matches_text_fallback(self, definition):
+        regions = definition.get("text_fallback")
+        if not regions:
+            return False
+        frame = auto.screenshot
+        if frame is None or frame.size != get_ui_profile(cfg).resolution:
+            return False
+
+        try:
+            for region in regions:
+                pixels = np.asarray(frame.crop(tuple(region["crop"])))
+                lines = ocr.recognize_multi_lines(pixels) or ()
+                pause_ctl.check_stop()
+                if "instance_types" in region:
+                    # 与副本入口使用同一份名称目录；赤萼页面显示花蕾名，其他类型显示副本名。
+                    catalog = get_raw_instance_names()
+                    targets = tuple(
+                        name.replace("2", "")
+                        for kind in region["instance_types"]
+                        for name in (catalog[kind].values() if kind == "拟造花萼（赤）" else catalog[kind])
+                        if name not in ("无", "跳过")
+                    )
+                else:
+                    targets = (region["text"],)
+                texts = ("".join(text.split()) for _, (text, _) in lines)
+                if not any(target in text if region.get("include") else text == target
+                           for text in texts for target in targets):
+                    return False
+        except Exception as error:
+            self.logger.debug(f"识别{definition['name']}的界面文字失败：{error}")
+            return False
+
+        self.logger.debug(f"已通过界面文字识别：{definition['name']}")
+        return True
 
     def _find_image(self, image_path, find_type, threshold=None, **kwargs):
         """
@@ -320,7 +512,7 @@ class Screen(metaclass=SingletonMeta):
                 for p in image_path:
                     try:
                         r = auto.find_element(p, find_type, threshold, **kwargs)
-                    except (InputInterrupted, GameWindowLost):
+                    except (AdbError, InputInterrupted, GameWindowLost, ProfileAssetNotFoundError):
                         raise
                     except Exception as e:
                         self.logger.debug(f"查找图片 {p} 出错: {e}")
@@ -334,8 +526,8 @@ class Screen(metaclass=SingletonMeta):
                 return best
             else:
                 return auto.find_element(image_path, find_type, threshold, **kwargs)
-        except (InputInterrupted, GameWindowLost):
-            # 后台模式下游戏窗口持续不可用或游戏已退出：照常向上报告，不能当作「未匹配」反复重试
+        except (AdbError, InputInterrupted, GameWindowLost, ProfileAssetNotFoundError):
+            # 窗口不可用或素材缺失应向上报告，不能当作未匹配反复重试。
             raise
         except Exception as e:
             self.logger.debug(f"_find_image 出错: {e}")
@@ -345,16 +537,60 @@ class Screen(metaclass=SingletonMeta):
         """
         记录错误日志并抛出异常
         """
+        raise_if_cloud_floating_ball(cfg, auto, logger=self.logger, take_screenshot=True)
         self.logger.error(log_message)
-        self.logger.error("请关闭帧率监控HUD、微星小飞机、游戏加加、HDR或N卡游戏滤镜等等任何可能影响游戏画面的软件")
-        self.logger.error("你可以通过 工具箱-游戏截图 判断当前游戏画面是否被正确获取")
+        backend = get_control_backend(cfg)
+        if backend == "local":
+            self.logger.error("请关闭帧率监控HUD、微星小飞机、游戏加加、HDR或N卡游戏滤镜等等任何可能影响游戏画面的软件")
+            self.logger.error("你可以通过 工具箱-游戏截图 判断当前游戏画面是否被正确获取")
+        elif backend == "cloud":
+            self.logger.error("使用云·星穹铁道请确保网络正常，浏览器能正常加载游戏画面")
         raise RuntimeError(error_message)
 
-    def ensure_current_screen_is_clean(self):
+    def close_item_reward(self):
+        """有界关闭触屏奖励弹窗，识别实际返回的页面后再交还导航。"""
+        attempts, retry_after = 0, 0.0
+        with limit_input_deadline(time.monotonic() + 12), screenshot_retry_timeout(2):
+            deadline = input_deadline.get()
+            while True:
+                pause_ctl.checkpoint()
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    if self.check_screen("item_reward"):
+                        if attempts < 3 and time.monotonic() >= retry_after:
+                            pause_ctl.checkpoint()
+                            if time.monotonic() >= deadline:
+                                break
+                            attempts += 1
+                            try:
+                                delivered = auto.click_element((960 / 1920, 854 / 1080, 0, 0), "crop",
+                                                               take_screenshot=False)
+                                self.logger.debug(f"关闭获得物品弹窗 {attempts}/3：点按回执={delivered}")
+                            finally:
+                                retry_after = time.monotonic() + 2
+                    elif self.get_current_screen(autotry=False, max_retries=1, take_screenshot=False):
+                        pause_ctl.checkpoint()
+                        if self.current_screen != "item_reward" and time.monotonic() < deadline:
+                            self.logger.info(f"当前界面：{green(self.get_name(self.current_screen))}")
+                            return True
+                except Exception as error:
+                    if isinstance(error, (AdbError, GameWindowLost, InputInterrupted,
+                                          ProfileAssetNotFoundError, TouchProfileInputError)) and not (
+                        getattr(error, "frame_only", False)
+                        or getattr(error, "code", None) in ("frame_timeout", "frame_clock_unavailable")
+                    ):
+                        raise
+                    self.logger.debug(f"获得物品弹窗关闭暂未确认：{error}")
+                time.sleep(min(0.3, max(0, deadline - time.monotonic())))
+        self.logger.warning("获得物品弹窗未能确认关闭，已停止本次收尾")
+        return False
+
+    def ensure_current_screen_is_clean(self, *, autotry=True):
         """
         确保当前游戏界面可以被正确识别
         """
-        if not self.get_current_screen():
+        if not self.get_current_screen(autotry=autotry):
             self.log_and_raise("无法识别当前游戏界面", "无法识别当前游戏界面")
 
     def get_operations(self, current_screen, next_screen):
@@ -385,21 +621,24 @@ class Screen(metaclass=SingletonMeta):
                     {
                         "__builtins__": __builtins__,
                         "auto": auto,
+                        "screen": self,
                         "time": time,
                         "cfg": cfg,
                     },
                 )
                 self.logger.debug("执行了一个操作")
-            except InputInterrupted:
-                # 后台输入需要用户处理（例如锁屏后无法移动光标）：不能当作普通操作失败吞掉
+            except (AdbError, InputInterrupted, TouchProfileInputError, ProfileAssetNotFoundError):
+                # 用户需处理的输入中断、触屏不支持的操作和缺少素材都直接报告。
                 raise
             except Exception as e:
                 self.logger.debug(f"未知的操作: {e}")
 
-    def wait_for_screen_change(self, next_screen, max_recursion=2, timeout_operations=None):
+    def wait_for_screen_change(self, next_screen, max_recursion=2, timeout_operations=None, *,
+                               autotry=True, on_timeout=None):
         """
         等待界面切换，如果未成功则根据重试次数决定是否重试
         :param timeout_operations: 超时后执行的可选操作列表，执行后会再次检测界面
+        :param on_timeout: 超时操作和重试均未到达目标时调用，恢复到目标后返回 True
         """
         for _ in range(20):
             self.logger.debug(f"等待：{self.get_name(next_screen)}")
@@ -422,42 +661,27 @@ class Screen(metaclass=SingletonMeta):
             self.wait_screen_change_time = 1
             if max_recursion > 0:
                 self.logger.warning(f"切换到 {self.get_name(next_screen)} 超时，准备重试")
-                self.change_to(next_screen, max_recursion=max_recursion - 1)
+                self.change_to(next_screen, max_recursion=max_recursion - 1, autotry=autotry,
+                               on_timeout=on_timeout)
+            elif on_timeout is not None and on_timeout():
+                if self.current_screen != next_screen:
+                    self.current_screen = next_screen
+                    self.logger.info(f"切换到：{green(self.get_name(next_screen))}")
+                    time.sleep(self.wait_screen_change_time)
             else:
                 self.log_and_raise(f"无法切换到 {self.get_name(next_screen)}", "无法切换到指定游戏界面")
 
-    def _switch_screen(self, current_screen, next_screen, max_recursion):
+    def _switch_screen(self, current_screen, next_screen, max_recursion, *, autotry, on_timeout):
         """
         执行从当前界面到下一个界面的切换操作，并处理重试逻辑
         """
         operations = self.get_operations(current_screen, next_screen)
         timeout_operations = self.get_timeout_operations(current_screen, next_screen)
         self.perform_operations(operations)
-        if current_screen == "main" and next_screen == "menu":
-            self._press_esc_again_if_still_on_main()
-        self.wait_for_screen_change(next_screen, max_recursion, timeout_operations or None)
+        self.wait_for_screen_change(next_screen, max_recursion, timeout_operations or None,
+                                    autotry=autotry, on_timeout=on_timeout)
 
-    def _press_esc_again_if_still_on_main(self):
-        """主界面第一次 ESC 可能只退出鼠标光标。
-
-        菜单动画大约一秒。这段时间里主界面锚点还在，不能立刻再按：
-        第二次会把刚刚打开的菜单关掉。锚点持续还在，才说明这次 ESC 没有生效。
-        """
-        for _ in range(4):
-            if self._menu_match_score(take_screenshot=True):
-                return
-            if not self._find_image(
-                self.screen_map["main"]["image_path"],
-                "image",
-                self.SCREEN_MATCH_THRESHOLD,
-                take_screenshot=False,
-            ):
-                return
-            time.sleep(0.3)
-        self.logger.info("主界面仍在，再按一次 ESC 打开手机菜单")
-        auto.press_key("esc")
-
-    def _navigate_through_path(self, path, max_recursion):
+    def _navigate_through_path(self, path, max_recursion, *, autotry, on_timeout):
         """
         沿着找到的路径导航，执行切换操作
         """
@@ -465,20 +689,28 @@ class Screen(metaclass=SingletonMeta):
         if count:
             self.logger.info(f"当前界面：{green(self.get_name(self.current_screen))}")
             for i in range(count):
-                self._switch_screen(path[i], path[i + 1], max_recursion)
+                self._switch_screen(path[i], path[i + 1], max_recursion, autotry=autotry,
+                                    on_timeout=on_timeout if i == count - 1 else None)
 
-    def change_to(self, target_screen, max_recursion=2):
+    def change_to(self, target_screen, max_recursion=2, *, autotry=True, on_timeout=None):
         """
         切换到目标界面，如果失败则退出进程
         :param target_screen: 目标界面
         :param max_recursion: 重试次数
+        :param autotry: 未识别界面时是否执行自动恢复动作
+        :param on_timeout: 仅在等待最终目标超时时尝试恢复
         """
 
-        self.ensure_current_screen_is_clean()
+        self.ensure_current_screen_is_clean(autotry=autotry)
+
+        if (get_ui_profile(cfg).name == "touch_720" and self.current_screen == "item_reward"
+                and target_screen != "item_reward"):
+            if not self.close_item_reward():
+                self.log_and_raise("获得物品弹窗未能关闭，无法继续导航", "无法关闭获得物品弹窗")
 
         path = self.find_shortest_path(self.current_screen, target_screen)
         if not path:
             self.log_and_raise(f"无法从 {self.get_name(self.current_screen)} 切换到 {self.get_name(target_screen)}", "无法切换到指定游戏界面")
 
-        self._navigate_through_path(path, max_recursion)
+        self._navigate_through_path(path, max_recursion, autotry=autotry, on_timeout=on_timeout)
         self.current_screen = target_screen
