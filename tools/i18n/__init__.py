@@ -242,6 +242,8 @@ TABLE_SOURCES = [
     ("app/setting_interface.py", (("DESCRIPTIONS", None),)),
     ("app/pages/run_mode.py", (("TAGS", None), ("DETAILS", None))),
     ("app/pages/tasks.py", (("PROGRESS_LABELS", None), ("GROUPS", None))),
+    ("app/content/special_model.py", (("STATE_TEXT", None), ("ROW_TEXT", None), ("REASONS", None), ("OUTCOMES", None))),
+    ("app/special_interface.py", (("SUBTITLE", None), ("NOTE_TEXT", None))),
     ("module/search/terms.py", (("SYNONYMS", None),)),
     ("app/content/settings_state.py", (("MANUAL", None),)),
     ("module/notification/results.py", (("REASONS", None),)),
@@ -335,7 +337,9 @@ def collect_table_literals() -> tuple[set[str], dict[str, str]]:
         "module/channel_catalog.py": {"Channel": (1, 3), "Field": (1, 3)},
         "module/task_catalog.py": {"Task": (1,)},
         "module/tool_catalog.py": {"Tool": (1, 2)},
+        "module/special_catalog.py": {"SpecialTask": (1, 3, 4)},
         "module/settings_registry.py": {"_plan": (1,), "_global": (1,)},
+        "module/game_clients.py": {"AdbGameClient": (1, 2)},
     }
     for rel, specs in constructors.items():
         for node in ast.walk(ast.parse((ROOT / rel).read_text(encoding="utf-8"))):
@@ -514,7 +518,7 @@ def run_checks() -> tuple[list[str], list[str]]:
 
 # 原生帮助阅读器侧栏的六篇手册，文档源由 module.docs.catalog.source_for 选择。
 # 后缀登记校验、译文完整性校验、zh_TW 生成共用此清单，防止多处清单漂移。
-DOC_BASES = ("Tutorial", "FAQ", "Background", "TasksTable", "Changelog")
+DOC_BASES = ("Tutorial", "FAQ", "Reference", "Background", "TasksTable", "Changelog")
 
 
 def check_docs(docs_dir: Path | None = None) -> list[str]:
@@ -568,8 +572,8 @@ def check_docs(docs_dir: Path | None = None) -> list[str]:
 # zh_TW 文档生成（繁体由简体基准机械转换，不需要人工翻译）
 # ---------------------------------------------------------------------------
 
-# 同步桌面帮助和另有繁体版本的安卓教程。
-ZH_TW_DOC_BASES = (*DOC_BASES, "Android")
+# 同步桌面帮助（含只有简繁中文的功能与设置详解）和另有繁体版本的安卓教程（含 Shizuku 激活教程）。
+ZH_TW_DOC_BASES = (*DOC_BASES, "Android", "Shizuku")
 
 # 生成器把转换声明放在标题后的第一个引用块，阅读器按声明文字识别。
 ZH_TW_DOC_NOTE = "> 本文件由簡體中文版經 OpenCC 簡繁轉換產生，用語以台灣習慣為準；內容如有差異，請以簡體中文版為準。"

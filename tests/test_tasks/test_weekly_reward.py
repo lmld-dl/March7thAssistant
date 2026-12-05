@@ -227,3 +227,17 @@ def test_divergent_keeps_match_result_and_checks_score_after_reward_failure(scen
     scene.config.save_timestamp.assert_called_once_with("weekly_divergent_timestamp")
     task.process_ornament.assert_not_called()
 
+
+def test_divergent_takeover_finishes_like_a_normal_run(scene, monkeypatch):
+    # 中途接管只是不重新开局：打完同样领奖，积分拿满时记下本周已完成。
+    scene.flow = "normal"
+    task = divergent.DivergentUniverse()
+    task.run = Mock()
+    task.loop = Mock(return_value=True)
+    monkeypatch.setattr(divergent.Date, "is_next_mon_x_am", lambda *args: True)
+    scene.auto.get_single_line_text.return_value = "18000/18000"
+    assert task.start(resume=True)
+    task.run.assert_not_called()
+    task.loop.assert_called_once_with()
+    assert scene.page == "claimed" and scene.keys == ["esc"]
+    scene.config.save_timestamp.assert_called_once_with("weekly_divergent_timestamp")

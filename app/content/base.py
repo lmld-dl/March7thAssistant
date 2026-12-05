@@ -84,7 +84,7 @@ class PageHost(QObject):
         for item in self._items:
             if keys.intersection(item.keys):
                 refresh_card(item, self)
-        if keys.intersection({"control_backend", "cloud_game_enable", "ui_profile", "currencywars_strategy"}):
+        if keys.intersection({"control_backend", "cloud_game_enable", "ui_profile", "adb_game_client", "currencywars_strategy", "unknowable_mode"}):
             self.refresh_visibility()
             if self.page_id == "run_mode":
                 self.adbStatusCard.refresh()
@@ -95,6 +95,8 @@ class PageHost(QObject):
 
     def refresh_visibility(self):
         visibility = Visibility.read(cfg)
+        if self.page_id == "power":
+            self.tpBeforeInstanceEnableCard.setEnabled(not visibility.touch)
         visible = frozenset(item.id for item in self._items if visibility.setting(item))
         if self._visible != visible:
             for item in self._items:

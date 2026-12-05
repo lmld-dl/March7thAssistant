@@ -3,7 +3,7 @@ from module.config import cfg
 from module.logger import log
 from module.notification.notification import Notification, NotificationLevel
 if sys.platform == 'win32':
-    from module.notification.winotify import WinotifyNotifier
+    from module.notification.windows import WindowsNotifier
 
 
 class _UnconfiguredChannel:
@@ -18,7 +18,8 @@ class NotifierFactory:
     # 精简客户端只保留 Windows 本地 Toast。旧配置里的其他渠道会被跳过，不导致启动失败。
     notifier_classes = {}
     if sys.platform == 'win32':
-        notifier_classes["winotify"] = WinotifyNotifier
+        # 保留渠道 ID，已有 notify_winotify_enable 配置及投递记录继续生效。
+        notifier_classes["winotify"] = WindowsNotifier
 
     @staticmethod
     def create_notifier(notifier_name, params, logger):

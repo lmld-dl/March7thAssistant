@@ -49,13 +49,13 @@ def test_touch_reward_capture_faults_continue_only_with_a_usable_session(monkeyp
         return png.getvalue()
 
     config = SimpleNamespace(
-        control_backend="adb", ui_profile="touch_720", power_enable=False, reward_enable=True,
+        control_backend="adb", ui_profile="touch_720", power_enable=False, build_target_enable=False, reward_enable=True,
         reward_dispatch_enable=True, reward_assist_enable=True, reward_mail_enable=False,
-        reward_srpass_enable=False, reward_message_enable=False,
+        reward_srpass_enable=False, reward_message_enable=False, reward_redemption_code_enable=False,
     )
     controller = AdbGameController(config)
     controller._display_id = 0
-    controller._service = SimpleNamespace(adb=SimpleNamespace(run=screencap))
+    controller._service = SimpleNamespace(adb=SimpleNamespace(run=screencap), client=SimpleNamespace(hello={}))
     monkeypatch.setattr(game, "get_game_controller", lambda *_args: controller)
     monkeypatch.setattr(screenshot, "cfg", config)
     monkeypatch.setattr(automation, "cfg", config)
@@ -114,6 +114,30 @@ def test_touch_reward_capture_faults_continue_only_with_a_usable_session(monkeyp
 
 def _ocr_line(text):
     return [([(0, 0), (10, 0), (10, 10), (0, 10)], (text, 0.99))]
+
+
+@pytest.mark.parametrize("failures", [0, 1, 3, 4])
+def test_training_retries_interrupted_card_navigation(monkeypatch, failures):
+    edge = Mock(side_effect=[False] * failures + [True])
+    frame = Image.new("RGB", (20, 20))
+    auto = Mock(screenshot=frame, take_screenshot=Mock(return_value=(frame, None, 1)))
+    monkeypatch.setattr(quest, "auto", auto)
+    monkeypatch.setattr(quest, "screen", Mock())
+    monkeypatch.setattr(quest.Quest, "activity", Mock(return_value=100))
+    monkeypatch.setattr(quest, "drag_to_edge", edge)
+    monkeypatch.setattr(quest, "drag_list", Mock(return_value=True))
+    monkeypatch.setattr(quest, "log", Mock())
+
+    if failures == 4:
+        with pytest.raises(quest.DailyTrainingError, match="未能确认实训任务卡片列表左端"):
+            quest.Quest.scan(False, read_tasks=False)
+        quest.drag_list.assert_not_called()
+    else:
+        activity, _, claimed = quest.Quest.scan(False, read_tasks=False)
+        assert (activity, claimed) == (100, 0)
+        quest.drag_list.assert_called_once()
+    assert edge.call_count == min(failures + 1, 4)
+    assert quest.log.warning.call_count == min(failures, 3)
 
 
 @pytest.mark.parametrize("touch", [False, True])

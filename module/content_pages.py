@@ -101,6 +101,9 @@ PAGES = (
         Group("materials", "资产处理"),
         Group("relics", "遗器清理", True),
     )),
+    Page("kitchen", "欢闹厨房", "special", "UiIcon.FOOD", "限时", (
+        Group("header", "领奖进度"),
+    )),
     Page("run", "运行", "page", "FIF.PLAY", "", (
         Group("schedule", "定时计划"),
     )),

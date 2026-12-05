@@ -50,7 +50,12 @@ class Quest(RewardTemplate):
         claimed = 0
         card_interrupted = False
         options = {"crop": CARDS, "duration": 0.6, "end_pause": 0.2, "settle": 0.45}
-        if not drag_to_edge(auto, LEFT, RIGHT, max_drags=6, **options):
+        for attempt in range(4):
+            if drag_to_edge(auto, LEFT, RIGHT, max_drags=6, **options):
+                break
+            if attempt < 3:
+                log.warning(f"未能确认实训任务卡片列表左端，准备重试（{attempt + 1}/3）")
+        else:
             raise DailyTrainingError("未能确认实训任务卡片列表左端")
         for _ in range(7):
             while collect and activity < TARGET_ACTIVITY:
@@ -135,7 +140,7 @@ class Quest(RewardTemplate):
                                 can_claim_milestones = False
                                 success = False
                                 break
-                        continue
+                        # 结果可能已生效，返回后仍领取已完成卡片，再决定是否需要补做。
                     if not collect and not read_more_actions:
                         break
                     activity, tasks, claimed = Quest.scan(collect, read_tasks=read_more_actions)

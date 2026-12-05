@@ -1,5 +1,6 @@
 """直接启动任务时的云游戏模式选择与失败状态回归。"""
 import ast
+import os
 import sys
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -63,7 +64,7 @@ def runner():
                       and isinstance(node.test.left, ast.Name)
                       and node.test.left.id == "__name__")
     names = ("game", "cfg", "cloud_game", "telemetry", "time", "Daily", "reward",
-             "Power", "CurrencyWars", "DivergentUniverse", "Fight", "Universe",
+             "Power", "CurrencyWars", "DivergentUniverse", "UnknowableDomain", "Fight", "Universe",
              "screen_test", "character_export", "challenge", "Redemption", "adb_check",
              "first_run", "pause_ctl", "ensure_exclusive_run", "version",
              "recover_temporary_graphics", "restore_temporary_graphics", "log", "publish_status", "run_session", "notif",
@@ -86,9 +87,11 @@ def runner():
                  GameRecoveryError=task_steps.GameRecoveryError,
                  GameStartupUnavailable=GameStartupUnavailable,
                  CloudGamePaidTimeExhaustedError=CloudGamePaidTimeExhaustedError)
-    scope.update(sys=sys, contextmanager=contextmanager, nullcontext=nullcontext,
+    scope.update(os=os, sys=sys, contextmanager=contextmanager, nullcontext=nullcontext,
                  pin_game_connection=pin_game_connection, time=SimpleNamespace(time=lambda: 0, sleep=MagicMock()))
-    scope["EXCLUSIVE_ACTIONS"] = PAUSABLE_TASKS | {"game", "game_update", "game_pre_download", "app_update", "adb_check"}
+    scope["EXCLUSIVE_ACTIONS"] = PAUSABLE_TASKS | {
+        "game", "game_update", "game_pre_download", "app_update", "adb_check", "kitchen",
+    }
     # 仅加载入口函数，避免导入 CLI 时触发权限检查或游戏操作。
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), scope)
     return SimpleNamespace(
@@ -114,6 +117,146 @@ def test_overview_retry_dispatches_only_requested_full_run_step(runner, monkeypa
         runner.Daily.start.assert_called_once_with(only="echo")
         touch_routine.assert_not_called()
     runner.Daily.routine.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["local"])
+def test_kitchen_cli_uses_the_entry_and_continuous_flow(runner, monkeypatch, backend):
+    from tools import kitchen_entry, kitchen_flow
+
+    calls = []
+    runner.game.start.side_effect = lambda **kwargs: calls.append(("start", (), kwargs))
+    monkeypatch.setattr(kitchen_entry, "enter_kitchen", lambda *args, **kwargs: calls.append(("entry", args, kwargs)))
+    monkeypatch.setattr(kitchen_flow, "run_flow", lambda *args, **kwargs: calls.append(("flow", args, kwargs)) or True)
+    runner.cfg.control_backend = backend
+    runner.cfg.ui_profile = "pc_1080"
+
+    assert runner.main(action="kitchen") is True
+    assert [call[0] for call in calls] == ["start", "entry", "flow"]
+    # 进度经日志模块输出（echo），图形界面才能显示时间和级别。
+    entry_echo, flow_echo = calls[1][2].pop("echo"), calls[2][2].pop("echo")
+    assert entry_echo is flow_echo and callable(flow_echo)
+    assert calls[1][2] == {"wait_for_game": 60}
+    assert calls[2][2] == {"max_minutes": 120, "wait_for_game": 60}
+    runner.game.start.assert_called_once_with(
+        screen_ready=kitchen_flow.game_screen_ready, preserve_cloud_session=True,
+    )
+    runner.game.connect_to_running_cloud_game.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["local"])
+@pytest.mark.parametrize("error", [GameStartupUnavailable("游戏启动持续不可用"), RunStopRequested()])
+def test_kitchen_startup_failure_keeps_the_activity_untouched(runner, monkeypatch, backend, error):
+    from tools import kitchen_entry, kitchen_flow
+
+    entry = MagicMock()
+    flow = MagicMock()
+    monkeypatch.setattr(kitchen_entry, "enter_kitchen", entry)
+    monkeypatch.setattr(kitchen_flow, "run_flow", flow)
+    runner.cfg.control_backend = backend
+    runner.cfg.ui_profile = "pc_1080"
+    runner.game.start.side_effect = error
+
+    with pytest.raises(type(error)):
+        runner.main(action="kitchen")
+
+    entry.assert_not_called()
+    flow.assert_not_called()
+    runner.game.start.assert_called_once()
+    runner.task_power_request.release.assert_called_once_with(runner.log)
+
+
+@pytest.mark.parametrize("scenario", ["running", "cold", "resize", "frame_recovers", "unavailable", "stopped"])
+def test_kitchen_uses_shared_local_startup_and_resolution_checks(runner, monkeypatch, scenario):
+    from tasks import game
+    from tasks.game import starrailcontroller as local
+    from tools import kitchen_entry, kitchen_flow
+    from utils import wait
+
+    now = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    for module in (game, local, wait):
+        monkeypatch.setattr(module, "time", clock)
+    config = SimpleNamespace(control_backend="local", ui_profile="pc_1080", start_game_timeout=1,
+                             auto_set_game_path_enable=False, auto_set_resolution_enable=True)
+    monkeypatch.setattr(game, "cfg", config)
+    monkeypatch.setattr(game, "task_power_request", MagicMock())
+    controller = MagicMock(launch_method="direct", launched_new_process=True)
+    controller.switch_to_game.return_value = scenario != "cold"
+    controller.is_game_running.return_value = scenario != "cold"
+    controller.start_game_process.side_effect = lambda: setattr(controller.switch_to_game, "return_value", True) or True
+    monkeypatch.setattr(game, "_local_game_process_running", lambda _: controller.is_game_running())
+    # 2560×1440 是受支持的 16:9，不会被改回 1080p。这里用非 16:9 的窗口确认自动调整仍会发起。
+    controller.get_resolution.side_effect = [(2560, 1080), (1920, 1080)] if scenario == "resize" else None
+    controller.get_resolution.return_value = (1920, 1080)
+    controller.check_resolution.side_effect = lambda *args, **kwargs: local.StarRailController.check_resolution(
+        controller, *args, **kwargs,
+    )
+    monkeypatch.setattr(game, "StarRailController", MagicMock(return_value=controller))
+    auto = MagicMock()
+    auto.input_handler.is_background = False
+    auto.find_element.return_value = None
+    monkeypatch.setattr(game, "auto", auto)
+    navigator = MagicMock()
+    navigator.get_current_screen.return_value = False
+    monkeypatch.setattr(game, "screen", navigator)
+
+    def checkpoint():
+        if scenario == "stopped" and now[0] >= 2:
+            raise RunStopRequested()
+
+    monkeypatch.setattr(game, "pause_ctl", SimpleNamespace(checkpoint=checkpoint, check_stop=checkpoint))
+    image = object()
+    capture = MagicMock(return_value=(1, (image, None, None)))
+    if scenario in ("frame_recovers", "unavailable", "stopped"):
+        def capture_frame():
+            if scenario != "frame_recovers" or now[0] < 3:
+                raise kitchen_flow.GameUnavailable("截图暂时不可用")
+            return 1, (image, None, None)
+        capture.side_effect = capture_frame
+    monkeypatch.setattr(kitchen_flow, "capture_game", capture)
+    monkeypatch.setattr(kitchen_entry, "inspect_entry", lambda _: kitchen_entry.EntryView("other"))
+    monkeypatch.setattr(kitchen_flow, "_current_page", lambda _: kitchen_flow.KitchenPage("营业中", "run-shift"))
+    entry = MagicMock()
+    flow = MagicMock(return_value=True)
+    monkeypatch.setattr(kitchen_entry, "enter_kitchen", entry)
+    monkeypatch.setattr(kitchen_flow, "run_flow", flow)
+    runner.cfg.control_backend = "local"
+    runner.cfg.ui_profile = "pc_1080"
+    runner.game.start.side_effect = game.start
+
+    if scenario in ("unavailable", "stopped"):
+        with pytest.raises(GameStartupUnavailable if scenario == "unavailable" else RunStopRequested):
+            runner.main(action="kitchen")
+        entry.assert_not_called()
+        flow.assert_not_called()
+    else:
+        assert runner.main(action="kitchen") is True
+        entry.assert_called_once()
+        flow.assert_called_once()
+    controller.check_resolution.assert_any_call(1920, 1080, auto_resize=True)
+    if scenario == "cold":
+        controller.start_game_process.assert_called_once_with()
+    else:
+        controller.start_game_process.assert_not_called()
+    if scenario == "resize":
+        controller.resize_game_window.assert_called_once()
+    controller.stop_game.assert_not_called()
+    navigator.recover_current_screen.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", ["local"])
+def test_kitchen_reports_failure_when_the_theme_store_round_is_unfinished(runner, monkeypatch, backend):
+    # 主线完成、神的甜品店营业一轮未完成：任务结果为失败并写明原因，不能记成成功。
+    from tools import kitchen_entry, kitchen_flow
+
+    monkeypatch.setattr(kitchen_entry, "enter_kitchen", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kitchen_flow, "run_flow", lambda *args, **kwargs: False)
+    runner.cfg.control_backend = backend
+    runner.cfg.ui_profile = "pc_1080"
+
+    assert runner.main(action="kitchen") is False
+    errors = [call.kwargs.get("error", "") for call in runner.run_session.note.call_args_list]
+    assert any("神的甜品店" in error for error in errors)
 
 
 @pytest.mark.parametrize("page,touch,allowed", [
@@ -153,7 +296,9 @@ PC_TASK_HANDLERS = {
     "currencywarsloop": "CurrencyWars.return_value.start",
     "currencywarstemp": "CurrencyWars.return_value.start",
     "divergentloop": "DivergentUniverse.return_value.start",
-    "divergenttemp": "DivergentUniverse.return_value.loop",
+    "divergenttemp": "DivergentUniverse.return_value.start",
+    "unknowable": "UnknowableDomain.return_value.start",
+    "unknowabletemp": "UnknowableDomain.return_value.start",
     "universe_gui": "Universe.gui",
     "fight_gui": "Fight.gui",
     "universe_update": "Universe.update",
@@ -167,8 +312,10 @@ PC_TASK_HANDLERS = {
 }
 
 
-@pytest.mark.parametrize("action", AVAILABLE_TASKS)
+@pytest.mark.parametrize("action", [k for k in AVAILABLE_TASKS if k != "kitchen"])
 def test_pc_command_dispatches_to_expected_handler(runner, action):
+    if action in ("unknowable", "unknowabletemp") and sys.platform != "win32":
+        pytest.skip("不可知域只支持 Windows 本地客户端")
     handler = runner
     for attribute in PC_TASK_HANDLERS[action].split("."):
         handler = getattr(handler, attribute)
@@ -191,7 +338,7 @@ def test_pc_command_dispatches_to_expected_handler(runner, action):
         handler.assert_called_once_with("memoryofchaos" if action == "forgottenhall" else action)
     if action == "universe":
         handler.assert_called_once_with(category="universe")
-    if action == "currencywarstemp":
+    if action in ("currencywarstemp", "divergenttemp", "unknowabletemp"):
         handler.assert_called_once_with(resume=True)
     runner.publish_status.assert_not_called()
 
@@ -1141,18 +1288,21 @@ def test_failed_gui_full_run_does_not_enter_cli_loop(runner, full_run_cleanup):
     full_run_cleanup.controller.shutdown.assert_not_called()
 
 
-def test_failed_desktop_twin_full_run_keeps_system_actions_disabled(runner, full_run_cleanup, monkeypatch):
+@pytest.mark.parametrize("action", ["Shutdown", "Exit"])
+def test_failed_desktop_twin_full_run_only_allows_exit(runner, full_run_cleanup, monkeypatch, action):
     from module.config import cfg
 
     monkeypatch.setenv("MARCH7TH_DESKTOP_TWIN", "1")
-    monkeypatch.setenv("MARCH7TH_AFTER_FINISH", "Shutdown")
+    monkeypatch.setenv("MARCH7TH_AFTER_FINISH", action)
     runner.cfg.after_finish = cfg.after_finish
-    assert runner.cfg.after_finish == "None"
 
     record = run_currency_wars_cli(runner, "main")
 
     assert (record["status"], record["exit_code"]) == ("failed", EXIT_FAILED)
-    full_run_cleanup.controller.shutdown.assert_not_called()
+    if action == "Exit":
+        full_run_cleanup.controller.shutdown.assert_called_once_with("Exit", on_stopped=full_run_cleanup.game._finish_game_run)
+    else:
+        full_run_cleanup.controller.shutdown.assert_not_called()
 
 
 def test_currency_wars_respects_explicit_exit_after_a_settled_loss(runner):
@@ -1208,7 +1358,8 @@ def test_touch_subtasks_run_without_pc_tasks(runner, monkeypatch, backend, actio
     if backend == "adb":
         runner.game.get_game_controller.assert_called_once_with("adb")
         runner.publish_status.assert_called_once_with(runner.game.get_game_controller.return_value, runner.run_session)
-        runner.game.get_game_controller.return_value.close.assert_called_once_with()
+        # 收尾统一走 finish_run：官服只结束会话，云·星穹铁道同时关闭 App。
+        runner.game.get_game_controller.return_value.finish_run.assert_called_once_with()
 
 
 @pytest.mark.parametrize("action", sorted(
@@ -1260,7 +1411,7 @@ def test_adb_cli_returns_failure_without_screenshot_or_pause(runner):
 
     assert raised.value.code == EXIT_FAILED
     scope["run_session"].note.assert_called_once_with(error=str(runner.adb_check.run.side_effect))
-    runner.game.get_game_controller.return_value.close.assert_called_once_with()
+    runner.game.get_game_controller.return_value.finish_run.assert_called_once_with()
     runner.task_power_request.acquire.assert_called_once_with(runner.log)
     runner.task_power_request.release.assert_called_once_with(runner.log)
     scope["run_session"].finish.assert_called_once_with(EXIT_FAILED)
@@ -1479,7 +1630,8 @@ def bind_currency_wars_local_startup(runner, state, monkeypatch, action):
     controller.switch_to_game.return_value = True
     controller.get_resolution.return_value = (1920, 1080)
     controller.screen_resolution = (2560, 1440)
-    controller.check_resolution.side_effect = lambda *size: controller_type.check_resolution(controller, *size)
+    controller.resize_game_window.return_value = False
+    controller.check_resolution.side_effect = lambda *size, **options: controller_type.check_resolution(controller, *size, **options)
     monkeypatch.setattr(game, "StarRailController", MagicMock(return_value=controller))
     screen = MagicMock()
     screen.get_current_screen.return_value = True
@@ -1533,7 +1685,8 @@ def test_currency_wars_startup_rechecks_resolution_without_closing_the_window(
 
     record = run_currency_wars_cli(runner, action)
 
-    controller.check_resolution.assert_any_call(1920, 1080)
+    controller.check_resolution.assert_any_call(
+        1920, 1080, auto_resize=game.game_option_enabled(game.cfg, "auto_set_resolution_enable"))
     controller.start_game_process.assert_not_called()
     controller.stop_game.assert_not_called()
     if outcome in ("missing_once", "read_error_once", "manual_adjustment",
@@ -1619,7 +1772,8 @@ def test_currency_wars_startup_uses_local_restart_to_apply_resolution(
 
     record = run_currency_wars_cli(runner, action)
 
-    controller.check_resolution.assert_any_call(1920, 1080)
+    controller.check_resolution.assert_any_call(
+        1920, 1080, auto_resize=game.game_option_enabled(game.cfg, "auto_set_resolution_enable"))
     applied = outcome in ("applied", "detected_path")
     if applied or outcome == "stop_failed":
         controller.stop_game.assert_called_once_with()

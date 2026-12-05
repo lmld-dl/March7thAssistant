@@ -33,9 +33,12 @@ AVAILABLE_TASKS = {
     "redemption": "兑换码",
     "screen_test": "界面可切换性测试",
     "character_export": "角色面板导出",
+    "kitchen": "欢闹厨房",
 }
 
-CLI_ONLY_TASKS = {"adb_check": "ADB 自检"}
+CLI_ONLY_TASKS = {
+    "adb_check": "ADB 自检",
+}
 
 TOUCH_ROUTINE_TASKS = frozenset({"main", "routine", "daily", "power", "screen_test", "game"})
 HOST_TASKS = frozenset()
@@ -48,10 +51,12 @@ def task_is_supported(task_id, config=None):
     backend = get_control_backend(config)
     if task_id == "adb_check":
         return backend == "adb"
+    if task_id == "kitchen":
+        return backend == "local" and get_ui_profile(config).name != "touch_720"
     if task_id in HOST_TASKS:
         return True
     if backend == "adb":
-        return task_id in TOUCH_ROUTINE_TASKS
+        return task_id in TOUCH_ROUTINE_TASKS or task_id == "redemption"
     if get_ui_profile(config).name == "touch_720":
         if backend == "cloud":
             return task_id == "mobileui_update"
@@ -101,6 +106,7 @@ PAUSABLE_TASKS = frozenset({
     "redemption",
     "screen_test",
     "character_export",
+    "kitchen",
 })
 
 

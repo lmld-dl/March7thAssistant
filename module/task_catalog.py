@@ -62,7 +62,7 @@ TASKS = (
     Task("activity", "检查签到、双倍掉落和活动热点。", ("activity_enable",), "activity", ("activity",)),
     Task("reward", "检查并领取已选的日常奖励。", ("reward_enable",), "reward", ("reward", "redemption"), touch=True),
     Task("echo", "按所选星期挑战历战余响。", ("echo_of_war_enable",), "echo", ("echo",), touch=True),
-    Task("currencywars", "参加货币战争并获取每周积分。", ("currencywars_enable",), "currencywars", ("currencywars",),
+    Task("currencywars", "参加货币战争并获取每周积分。", ("currencywars_enable",), "currencywars", ("weekly_currencywars",),
          tuple(TASK_MENUS["currencywars"].items()), (("weekly", "刷周积分"), ("promotion", "刷晋升点"), ("rank", "冲职级"))),
     Task("universe", "获取差分宇宙每周积分。", ("weekly_divergent_enable",), "divergent",
          ("weekly_divergent",), tuple(TASK_MENUS["universe"].items())),
@@ -96,7 +96,7 @@ def status(task, rows, config, *, supported=True):
         kind = "unsupported"
     else:
         states = {row.status for row in steps}
-        kind = next((s for s in ("running", "pending", "claim_only", "not_due", "zero_count",
+        kind = next((s for s in ("running", "pending", "claim_only", "done_repeat", "not_due", "zero_count",
                                  "done_day", "done_week", "done_month", "unsupported", "disabled")
                      if s in states), "unknown")
     progress = tuple((key, config.get_value(key)) for item in SETTINGS if item.page == task.id
@@ -115,11 +115,11 @@ class OrderState:
 
 def power_order(config):
     """清体力依次考虑的三个来源，以及按现在的设置会不会用到。顺序和 Power.run 一致。"""
-    from module.content_visibility import Visibility
+    from module.connection_values import build_target_supported
     from tasks.power.policy import remaining_plan
     plan, remaining = config.power_plan, remaining_plan(config)
     stop = bool(remaining) and not config.power_plan_continue
-    target = bool(config.build_target_enable) and not Visibility.read(config).touch
+    target = bool(config.build_target_enable) and build_target_supported(config)
     name = (config.instance_names or {}).get(config.instance_type)
     chosen = bool(name) and name != "无"
     after = ("skip", tr("计划刷完就停，不会刷")) if stop else ("then", tr("计划刷完再刷"))

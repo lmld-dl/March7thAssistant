@@ -138,7 +138,6 @@ class TestResolutionCheck:
         assert sleep.call_count == 4
         message = controller.log_error.call_args_list[0][0][0]
         assert "2560x1080" in message
-        assert "2560x1440" in message
         assert "1920x1080" in message
 
     def test_missing_window_fails_immediately(self, monkeypatch):
@@ -149,7 +148,7 @@ class TestResolutionCheck:
         controller = _controller(None)
 
         with pytest.raises(RuntimeError, match="游戏分辨率获取失败"):
-            controller.check_resolution()
+            controller.check_resolution(1920, 1080)
 
         sleep.assert_not_called()
 
